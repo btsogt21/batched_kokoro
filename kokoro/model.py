@@ -1,12 +1,16 @@
 from .istftnet import Decoder
-from .modules import CustomAlbert, ProsodyPredictor, TextEncoder
+from .modules import CustomAlbert, ProsodyPredictor, TextEncoder, lengthAwareLSTM
+from .g2p import G2PConverter, G2PItem, G2PResult
 from dataclasses import dataclass
 from huggingface_hub import hf_hub_download
 from loguru import logger
 from transformers import AlbertConfig
 from typing import Dict, Optional, Union
+from torch.nn.utils.rnn import pad_sequence
+from torch._tensor import Tensor
 import json
 import torch
+import torch.nn.functional as F
 
 class KModel(torch.nn.Module):
     '''
@@ -82,59 +86,96 @@ class KModel(torch.nn.Module):
     class Output:
         audio: torch.FloatTensor
         pred_dur: Optional[torch.LongTensor] = None
-
+        
+    def prep_phonemes(
+        self,
+        phoneme_results: list[str],
+        pack: Tensor,
+        speed: float
+    ):
+        input_ids = [
+            torch.LongTensor([
+                0,
+                *(self.vocab[p] for p in ph if self.vocab.get(p) is not None),
+                0
+            ]).to(self.device) for ph in phoneme_results
+        ]
+        input_lengths = torch.LongTensor([t.shape[0] for t in input_ids])
+        input_ids = pad_sequence(input_ids, batch_first = True, padding_value=0).to(self.device)
+        pack_tensors = torch.stack(
+            [
+                pack[len(ph)-1].squeeze(0) if len(ph) else pack[0] for ph in phoneme_results
+            ]
+        ).to(self.device)
+        speed_tensors = torch.full(
+            (len(phoneme_results),),
+            speed,
+            dtype=torch.float32,
+            device=self.device 
+        )
+        return input_ids, input_lengths, pack_tensors, speed_tensors
+    
     @torch.no_grad()
     def forward_with_tokens(
         self,
         input_ids: torch.LongTensor,
+        input_lengths: torch.LongTensor,
         ref_s: torch.FloatTensor,
-        speed: float = 1
+        speed_tensors: torch.FloatTensor,
     ) -> tuple[torch.FloatTensor, torch.LongTensor]:
-        input_lengths = torch.full(
-            (input_ids.shape[0],), 
-            input_ids.shape[-1], 
-            device=input_ids.device,
-            dtype=torch.long
-        )
 
         text_mask = torch.arange(input_lengths.max()).unsqueeze(0).expand(input_lengths.shape[0], -1).type_as(input_lengths)
         text_mask = torch.gt(text_mask+1, input_lengths.unsqueeze(1)).to(self.device)
-        bert_dur = self.bert(input_ids, attention_mask=(~text_mask).int())
+        attention_mask = (~text_mask).float()
+        bert_dur = self.bert(input_ids, attention_mask=attention_mask)
         d_en = self.bert_encoder(bert_dur).transpose(-1, -2)
         s = ref_s[:, 128:]
         d = self.predictor.text_encoder(d_en, s, input_lengths, text_mask)
-        x, _ = self.predictor.lstm(d)
+        x, _ = lengthAwareLSTM(self.predictor.lstm, d, input_lengths)
         duration = self.predictor.duration_proj(x)
-        duration = torch.sigmoid(duration).sum(axis=-1) / speed
-        pred_dur = torch.round(duration).clamp(min=1).long().squeeze()
-        indices = torch.repeat_interleave(torch.arange(input_ids.shape[1], device=self.device), pred_dur)
-        pred_aln_trg = torch.zeros((input_ids.shape[1], indices.shape[0]), device=self.device)
-        pred_aln_trg[indices, torch.arange(indices.shape[0])] = 1
-        pred_aln_trg = pred_aln_trg.unsqueeze(0).to(self.device)
-        en = d.transpose(-1, -2) @ pred_aln_trg
-        F0_pred, N_pred = self.predictor.F0Ntrain(en, s)
+        pred_dur = torch.round(((torch.sigmoid(duration)).sum(dim=-1).clamp(min=1) * attention_mask) / speed_tensors.unsqueeze(1).to(self.device)).long()
+        sequence_lengths = pred_dur.sum(dim=1)
+        max_frames = sequence_lengths.max().item()
+        indices = torch.arange(max_frames, device=self.device).view(1, 1, -1)
+        duration_cumulative = pred_dur.cumsum(dim=1).unsqueeze(-1)
+        mask1 = duration_cumulative > indices
+        mask2 = indices >= torch.cat([torch.zeros(duration.shape[0], 1, 1, device=self.device), duration_cumulative[:,:-1,:]],dim=1)
+        pred_aln_trgs = (mask1 & mask2).float()
+        en = d.transpose(-1, -2) @ pred_aln_trgs
         t_en = self.text_encoder(input_ids, input_lengths, text_mask)
-        asr = t_en @ pred_aln_trg
-        audio = self.decoder(asr, F0_pred, N_pred, ref_s[:, :128]).squeeze()
-        return audio, pred_dur
+        asr = t_en @ pred_aln_trgs
+        updated_frame_mask = (indices.squeeze(1).expand(en.shape[0], -1) >= sequence_lengths.unsqueeze(1)).to(self.device)
+        updated_frame_mask = (~updated_frame_mask).float()
+        F0_pred, N_pred = self.predictor.F0Ntrain(en , s, sequence_lengths, updated_frame_mask)
+        m = self.decoder(asr, F0_pred, N_pred, ref_s[:, :128], updated_frame_mask)
+        updated_frame_mask = F.interpolate(updated_frame_mask.unsqueeze(1), scale_factor=2, mode='nearest').squeeze(1)
+        audio = self.decoder.generator(m, ref_s[:, :128], F0_pred.squeeze(1), updated_frame_mask).squeeze(1)
+        pred_durs = (sequence_lengths * (audio.shape[-1]//max_frames)).long()
 
+        return audio, pred_durs
+    
     def forward(
         self,
-        phonemes: str,
-        ref_s: torch.FloatTensor,
+        phonemes: list[str],
+        # ref_s: torch.FloatTensor,
+        pack: Tensor,
         speed: float = 1,
         return_output: bool = False
-    ) -> Union['KModel.Output', torch.FloatTensor]:
-        input_ids = list(filter(lambda i: i is not None, map(lambda p: self.vocab.get(p), phonemes)))
-        logger.debug(f"phonemes: {phonemes} -> input_ids: {input_ids}")
-        assert len(input_ids)+2 <= self.context_length, (len(input_ids)+2, self.context_length)
-        input_ids = torch.LongTensor([[0, *input_ids, 0]]).to(self.device)
-        ref_s = ref_s.to(self.device)
-        audio, pred_dur = self.forward_with_tokens(input_ids, ref_s, speed)
-        audio = audio.squeeze().cpu()
-        pred_dur = pred_dur.cpu() if pred_dur is not None else None
-        logger.debug(f"pred_dur: {pred_dur}")
-        return self.Output(audio=audio, pred_dur=pred_dur) if return_output else audio
+    ):
+        input_ids, input_lengths, pack_tensors, speed_tensors = self.prep_phonemes(
+            phonemes,
+            pack,
+            speed
+        )
+        audio, pred_durs = self.forward_with_tokens(
+            input_ids,
+            input_lengths,
+            pack_tensors,
+            speed_tensors
+        )
+        audio = [a[:l].cpu() for a, l in zip(audio, pred_durs)]
+        
+        return audio
 
 class KModelForONNX(torch.nn.Module):
     def __init__(self, kmodel: KModel):

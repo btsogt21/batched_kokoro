@@ -1,4 +1,5 @@
 from .model import KModel
+from .g2p import G2PConverter, G2PItem, G2PResult
 from dataclasses import dataclass
 from huggingface_hub import hf_hub_download
 from loguru import logger
@@ -113,36 +114,8 @@ class KPipeline:
                                        Try setting device='cpu' or check CUDA installation.""")
                 raise
         self.voices = {}
-        if lang_code in 'ab':
-            try:
-                fallback = espeak.EspeakFallback(british=lang_code=='b')
-            except Exception as e:
-                logger.warning("EspeakFallback not Enabled: OOD words will be skipped")
-                logger.warning({str(e)})
-                fallback = None
-            self.g2p = en.G2P(trf=trf, british=lang_code=='b', fallback=fallback, unk='')
-        elif lang_code == 'j':
-            try:
-                from misaki import ja
-                self.g2p = ja.JAG2P()
-            except ImportError:
-                logger.error("You need to `pip install misaki[ja]` to use lang_code='j'")
-                raise
-        elif lang_code == 'z':
-            try:
-                from misaki import zh
-                self.g2p = zh.ZHG2P(
-                    version=None if repo_id.endswith('/Kokoro-82M') else '1.1',
-                    en_callable=en_callable
-                )
-            except ImportError:
-                logger.error("You need to `pip install misaki[zh]` to use lang_code='z'")
-                raise
-        else:
-            language = LANG_CODES[lang_code]
-            logger.warning(f"Using EspeakG2P(language='{language}'). Chunking logic not yet implemented, so long texts may be truncated unless you split them with '\\n'.")
-            self.g2p = espeak.EspeakG2P(language=language)
-
+        self.g2p = G2PConverter()
+        
     def load_single_voice(self, voice: str):
         if voice in self.voices:
             return self.voices[voice]
@@ -175,6 +148,7 @@ class KPipeline:
             return packs[0]
         self.voices[voice] = torch.mean(torch.stack(packs), dim=0)
         return self.voices[voice]
+        
 
     @staticmethod
     def tokens_to_ps(tokens: List[en.MToken]) -> str:
@@ -364,8 +338,10 @@ class KPipeline:
         voice: Optional[str] = None,
         speed: Union[float, Callable[[int], float]] = 1,
         split_pattern: Optional[str] = r'\n+',
-        model: Optional[KModel] = None
-    ) -> Generator['KPipeline.Result', None, None]:
+        model: Optional[KModel] = None,
+        batch_size: int = 16
+    ):
+        # Generator['KPipeline.Result', None, None]
         model = model or self.model
         if model and voice is None:
             raise ValueError('Specify a voice: en_us_pipeline(text="Hello world!", voice="af_heart")')
@@ -375,68 +351,23 @@ class KPipeline:
         if isinstance(text, str):
             text = re.split(split_pattern, text.strip()) if split_pattern else [text]
             
-        # Process each segment
-        for graphemes_index, graphemes in enumerate(text):
-            if not graphemes.strip():  # Skip empty segments
-                continue
-                
-            # English processing (unchanged)
-            if self.lang_code in 'ab':
-                logger.debug(f"Processing English text: {graphemes[:50]}{'...' if len(graphemes) > 50 else ''}")
-                _, tokens = self.g2p(graphemes)
-                for gs, ps, tks in self.en_tokenize(tokens):
-                    if not ps:
-                        continue
-                    elif len(ps) > 510:
-                        logger.warning(f"Unexpected len(ps) == {len(ps)} > 510 and ps == '{ps}'")
-                        ps = ps[:510]
-                    output = KPipeline.infer(model, ps, pack, speed) if model else None
-                    if output is not None and output.pred_dur is not None:
-                        KPipeline.join_timestamps(tks, output.pred_dur)
-                    yield self.Result(graphemes=gs, phonemes=ps, tokens=tks, output=output, text_index=graphemes_index)
+        # Process each segment in batches
+        for i in range(0, len(text), batch_size):
+            batch_segments = text[i:i+batch_size]
             
-            # Non-English processing with chunking
-            else:
-                # Split long text into smaller chunks (roughly 400 characters each)
-                # Using sentence boundaries when possible
-                chunk_size = 400
-                chunks = []
-                
-                # Try to split on sentence boundaries first
-                sentences = re.split(r'([.!?]+)', graphemes)
-                current_chunk = ""
-                
-                for i in range(0, len(sentences), 2):
-                    sentence = sentences[i]
-                    # Add the punctuation back if it exists
-                    if i + 1 < len(sentences):
-                        sentence += sentences[i + 1]
-                        
-                    if len(current_chunk) + len(sentence) <= chunk_size:
-                        current_chunk += sentence
-                    else:
-                        if current_chunk:
-                            chunks.append(current_chunk.strip())
-                        current_chunk = sentence
-                
-                if current_chunk:
-                    chunks.append(current_chunk.strip())
-                
-                # If no chunks were created (no sentence boundaries), fall back to character-based chunking
-                if not chunks:
-                    chunks = [graphemes[i:i+chunk_size] for i in range(0, len(graphemes), chunk_size)]
-                
-                # Process each chunk
-                for chunk in chunks:
-                    if not chunk.strip():
-                        continue
-                        
-                    ps, _ = self.g2p(chunk)
-                    if not ps:
-                        continue
-                    elif len(ps) > 510:
-                        logger.warning(f'Truncating len(ps) == {len(ps)} > 510')
-                        ps = ps[:510]
-                        
-                    output = KPipeline.infer(model, ps, pack, speed) if model else None
-                    yield self.Result(graphemes=chunk, phonemes=ps, output=output, text_index=graphemes_index)
+            if not batch_segments:
+                continue
+            g2p_items = [G2PItem(text=seg, language=self.lang_code) for seg in batch_segments]
+            try:
+                batch_phonemes = [result.phonemes for result in self.g2p.process_batch(g2p_items)]
+            except Exception as e:
+                logger.error(f"G2P batch processing error: {e}")
+                raise e
+            audio_tensors = model(batch_phonemes, pack, speed) if model else [None] * len(batch_phonemes)
+            
+            for audio in audio_tensors:
+                yield self.Result(
+                    graphemes='',
+                    phonemes='',
+                    output=KModel.Output(audio=audio) if audio is not None else None
+                )

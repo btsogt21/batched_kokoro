@@ -1,11 +1,10 @@
 # ADAPTED from https://github.com/yl4579/StyleTTS2/blob/main/Modules/istftnet.py
-from kokoro.custom_stft import CustomSTFT
 from torch.nn.utils.parametrizations import weight_norm
 import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
+import warnings
 
 # https://github.com/yl4579/StyleTTS2/blob/main/Modules/utils.py
 def init_weights(m, mean=0.0, std=0.01):
@@ -16,20 +15,59 @@ def init_weights(m, mean=0.0, std=0.01):
 def get_padding(kernel_size, dilation=1):
     return int((kernel_size*dilation - dilation)/2)
 
+class PaddedInstanceNorm1d(nn.Module):
+    def __init__(self, num_features, eps=1e-5, affine=False):
+        super().__init__()
+        self.num_features = num_features
+        self.eps = eps
+        self.affine = affine
+        if self.affine:
+            self.weight = nn.Parameter(torch.ones(1, num_features, 1))
+            self.bias = nn.Parameter(torch.zeros(1, num_features, 1))
+        else:
+            self.register_parameter('weight', None)
+            self.register_parameter('bias', None)
+
+    def forward(self, x, mask):
+        # x: [B, C, T]
+        # mask: [B, 1, T]
+        
+        # Calculate mean and variance on unpadded regions
+        masked_x = x * mask
+        sum_x = torch.sum(masked_x, dim=2, keepdim=True)
+        count = torch.sum(mask, dim=2, keepdim=True)
+        mean = sum_x / (count + self.eps)
+        
+        # Calculate variance
+        var = (masked_x - mean)**2 * mask
+        var = torch.sum(var, dim=2, keepdim=True) / (count + self.eps)
+        
+        # Normalize
+        x_normalized = (x - mean) / torch.sqrt(var + self.eps)
+        
+        # Apply mask to zero out padded regions
+        x_normalized = x_normalized * mask
+        
+        if self.affine:
+            x_normalized = self.weight * x_normalized + self.bias
+            
+        return x_normalized
 
 class AdaIN1d(nn.Module):
     def __init__(self, style_dim, num_features):
         super().__init__()
-        # affine should be False, however there's a bug in the old torch.onnx.export (not newer dynamo) that causes the channel dimension to be lost if affine=False. When affine is true, there's additional learnably parameters. This shouldn't really matter setting it to True, since we're in inference mode
-        self.norm = nn.InstanceNorm1d(num_features, affine=True)
+        # affine should be False, however there's a bug in the old torch.onnx.export (not newer dynamo) 
+        # that causes the channel dimension to be lost if affine=False. When affine is true, 
+        # there's additional learnably parameters. This shouldn't really matter setting it to True, since we're in inference mode
+        self.masked_norm = PaddedInstanceNorm1d(num_features)
         self.fc = nn.Linear(style_dim, num_features*2)
 
-    def forward(self, x, s):
+    def forward(self, x, s, frame_mask):
         h = self.fc(s)
         h = h.view(h.size(0), h.size(1), 1)
         gamma, beta = torch.chunk(h, chunks=2, dim=1)
-        return (1 + gamma) * self.norm(x) + beta
-
+        x = ((1 + gamma) * self.masked_norm(x, frame_mask) + beta) * frame_mask
+        return x
 
 class AdaINResBlock1(nn.Module):
     def __init__(self, channels, kernel_size=3, dilation=(1, 3, 5), style_dim=64):
@@ -65,17 +103,16 @@ class AdaINResBlock1(nn.Module):
         self.alpha1 = nn.ParameterList([nn.Parameter(torch.ones(1, channels, 1)) for i in range(len(self.convs1))])
         self.alpha2 = nn.ParameterList([nn.Parameter(torch.ones(1, channels, 1)) for i in range(len(self.convs2))])
 
-    def forward(self, x, s):
+    def forward(self, x, s, frame_mask):
         for c1, c2, n1, n2, a1, a2 in zip(self.convs1, self.convs2, self.adain1, self.adain2, self.alpha1, self.alpha2):
-            xt = n1(x, s)
+            xt = n1(x, s, frame_mask)
             xt = xt + (1 / a1) * (torch.sin(a1 * xt) ** 2)  # Snake1D
-            xt = c1(xt)
-            xt = n2(xt, s)
+            xt = c1(xt) * frame_mask
+            xt = n2(xt, s, frame_mask)
             xt = xt + (1 / a2) * (torch.sin(a2 * xt) ** 2)  # Snake1D
-            xt = c2(xt)
+            xt = c2(xt) * frame_mask
             x = xt + x
         return x
-
 
 class TorchSTFT(nn.Module):
     def __init__(self, filter_length=800, hop_length=200, win_length=800, window='hann'):
@@ -94,16 +131,17 @@ class TorchSTFT(nn.Module):
         return torch.abs(forward_transform), torch.angle(forward_transform)
 
     def inverse(self, magnitude, phase):
-        inverse_transform = torch.istft(
-            magnitude * torch.exp(phase * 1j),
-            self.filter_length, self.hop_length, self.win_length, window=self.window.to(magnitude.device))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            inverse_transform = torch.istft(
+                magnitude * torch.exp(phase * 1j),
+                self.filter_length, self.hop_length, self.win_length, window=self.window.to(magnitude.device))
         return inverse_transform.unsqueeze(-2)  # unsqueeze to stay consistent with conv_transpose1d implementation
 
     def forward(self, input_data):
         self.magnitude, self.phase = self.transform(input_data)
         reconstruction = self.inverse(self.magnitude, self.phase)
         return reconstruction
-
 
 class SineGen(nn.Module):
     """ Definition of sine generator
@@ -189,7 +227,6 @@ class SineGen(nn.Module):
         output sine_tensor: tensor(batchsize=1, length, dim)
         output uv: tensor(batchsize=1, length, 1)
         """
-        f0_buf = torch.zeros(f0.shape[0], f0.shape[1], self.dim, device=f0.device)
         # fundamental component
         fn = torch.multiply(f0, torch.FloatTensor([[range(1, self.harmonic_num + 2)]]).to(f0.device))
         # generate sine waveforms
@@ -207,7 +244,6 @@ class SineGen(nn.Module):
         # then: additive noise
         sine_waves = sine_waves * uv + noise
         return sine_waves, uv, noise
-
 
 class SourceModuleHnNSF(nn.Module):
     """ SourceModule for hn-nsf
@@ -238,7 +274,7 @@ class SourceModuleHnNSF(nn.Module):
         self.l_linear = nn.Linear(harmonic_num + 1, 1)
         self.l_tanh = nn.Tanh()
 
-    def forward(self, x):
+    def forward(self, x, mask):
         """
         Sine_source, noise_source = SourceModuleHnNSF(F0_sampled)
         F0_sampled (batchsize, length, 1)
@@ -246,18 +282,19 @@ class SourceModuleHnNSF(nn.Module):
         noise_source (batchsize, length 1)
         """
         # source for harmonic branch
-        with torch.no_grad():
-            sine_wavs, uv, _ = self.l_sin_gen(x)
-        sine_merge = self.l_tanh(self.l_linear(sine_wavs))
-        # source for noise branch, in the same shape as uv
-        noise = torch.randn_like(uv) * self.sine_amp / 3
-        return sine_merge, noise, uv
+        sine_wavs, uv, _ = self.l_sin_gen(x)
+        sine_wavs = sine_wavs * mask
 
+        sine_merge = self.l_tanh(self.l_linear(sine_wavs))
+        sine_merge = sine_merge * mask
+
+        return sine_merge
 
 class Generator(nn.Module):
     def __init__(self, style_dim, resblock_kernel_sizes, upsample_rates, upsample_initial_channel, resblock_dilation_sizes, upsample_kernel_sizes, gen_istft_n_fft, gen_istft_hop_size, disable_complex=False):
         super(Generator, self).__init__()
         self.num_kernels = len(resblock_kernel_sizes)
+        self.upsample_rates = upsample_rates
         self.num_upsamples = len(upsample_rates)
         self.m_source = SourceModuleHnNSF(
                     sampling_rate=24000,
@@ -290,40 +327,42 @@ class Generator(nn.Module):
         self.ups.apply(init_weights)
         self.conv_post.apply(init_weights)
         self.reflection_pad = nn.ReflectionPad1d((1, 0))
-        self.stft = (
-            CustomSTFT(filter_length=gen_istft_n_fft, hop_length=gen_istft_hop_size, win_length=gen_istft_n_fft)
-            if disable_complex
-            else TorchSTFT(filter_length=gen_istft_n_fft, hop_length=gen_istft_hop_size, win_length=gen_istft_n_fft)
-        )
+        self.stft = TorchSTFT(filter_length=gen_istft_n_fft, hop_length=gen_istft_hop_size, win_length=gen_istft_n_fft)
 
-    def forward(self, x, s, f0):
-        with torch.no_grad():
-            f0 = self.f0_upsamp(f0[:, None]).transpose(1, 2)  # bs,n,t
-            har_source, noi_source, uv = self.m_source(f0)
-            har_source = har_source.transpose(1, 2).squeeze(1)
-            har_spec, har_phase = self.stft.transform(har_source)
-            har = torch.cat([har_spec, har_phase], dim=1)
+    def forward(self, x, s, f0, frame_mask):
+        f0 = self.f0_upsamp(f0[:, None]).transpose(1, 2)
+        f0_mask = self.f0_upsamp(frame_mask[:, None]).transpose(1, 2)
+        har_source = self.m_source(f0, f0_mask)
+        har_source = har_source.transpose(1, 2).squeeze(1)
+
+        har_spec, har_phase = self.stft.transform(har_source)
+        har = torch.cat([har_spec, har_phase], dim=1)
+        frame_mask = frame_mask.unsqueeze(1)
+
         for i in range(self.num_upsamples):
-            x = F.leaky_relu(x, negative_slope=0.1) 
-            x_source = self.noise_convs[i](har)
-            x_source = self.noise_res[i](x_source, s)
+            x = F.leaky_relu(x, negative_slope=0.1)
             x = self.ups[i](x)
+            frame_mask = F.interpolate(frame_mask, scale_factor=self.upsample_rates[i], mode='nearest')
             if i == self.num_upsamples - 1:
                 x = self.reflection_pad(x)
+                frame_mask = self.reflection_pad(frame_mask)
+
+            x_source = self.noise_convs[i](har) * frame_mask
+            x_source = self.noise_res[i](x_source, s, frame_mask)
+                
+            x = x * frame_mask
             x = x + x_source
-            xs = None
-            for j in range(self.num_kernels):
-                if xs is None:
-                    xs = self.resblocks[i*self.num_kernels+j](x, s)
-                else:
-                    xs += self.resblocks[i*self.num_kernels+j](x, s)
+
+            res_start_index = i * self.num_kernels
+            xs = sum(self.resblocks[res_start_index+k](x, s, frame_mask) for k in range(self.num_kernels))
             x = xs / self.num_kernels
+
         x = F.leaky_relu(x)
         x = self.conv_post(x)
         spec = torch.exp(x[:,:self.post_n_fft // 2 + 1, :])
         phase = torch.sin(x[:, self.post_n_fft // 2 + 1:, :])
-        return self.stft.inverse(spec, phase)
-
+        output = self.stft.inverse(spec, phase)
+        return output
 
 class UpSample1d(nn.Module):
     def __init__(self, layer_type):
@@ -331,22 +370,21 @@ class UpSample1d(nn.Module):
         self.layer_type = layer_type
 
     def forward(self, x):
-        if self.layer_type == 'none':
+        if not self.layer_type:
             return x
         else:
             return F.interpolate(x, scale_factor=2, mode='nearest')
 
-
 class AdainResBlk1d(nn.Module):
-    def __init__(self, dim_in, dim_out, style_dim=64, actv=nn.LeakyReLU(0.2), upsample='none', dropout_p=0.0):
+    def __init__(self, dim_in, dim_out, style_dim=64, actv=nn.LeakyReLU(0.2), upsample=False, dropout_p=0.0):
         super().__init__()
         self.actv = actv
         self.upsample_type = upsample
-        self.upsample = UpSample1d(upsample)
+        self.upsample1d = UpSample1d(upsample)
         self.learned_sc = dim_in != dim_out
         self._build_weights(dim_in, dim_out, style_dim)
         self.dropout = nn.Dropout(dropout_p)
-        if upsample == 'none':
+        if not self.upsample_type:
             self.pool = nn.Identity()
         else:
             self.pool = weight_norm(nn.ConvTranspose1d(dim_in, dim_in, kernel_size=3, stride=2, groups=dim_in, padding=1, output_padding=1))
@@ -359,27 +397,29 @@ class AdainResBlk1d(nn.Module):
         if self.learned_sc:
             self.conv1x1 = weight_norm(nn.Conv1d(dim_in, dim_out, 1, 1, 0, bias=False))
 
-    def _shortcut(self, x):
-        x = self.upsample(x)
+    def _shortcut(self, x, frame_mask):
+        x = self.upsample1d(x)
         if self.learned_sc:
             x = self.conv1x1(x)
+        if frame_mask is not None:
+            x = x * frame_mask
         return x
 
-    def _residual(self, x, s):
-        x = self.norm1(x, s)
+    def _residual(self, x, s, upsampled_mask, frame_mask):
+        x = self.norm1(x, s, frame_mask)
         x = self.actv(x)
         x = self.pool(x)
         x = self.conv1(self.dropout(x))
-        x = self.norm2(x, s)
+        x = self.norm2(x, s, upsampled_mask)
         x = self.actv(x)
         x = self.conv2(self.dropout(x))
         return x
 
-    def forward(self, x, s):
-        out = self._residual(x, s)
-        out = (out + self._shortcut(x)) * torch.rsqrt(torch.tensor(2))
-        return out
-
+    def forward(self, x, s, frame_mask):
+        upsampled_mask = self.upsample1d(frame_mask)
+        out = self._residual(x, s, upsampled_mask, frame_mask)
+        out = (out + self._shortcut(x, upsampled_mask)) * torch.rsqrt(torch.tensor(2)) * upsampled_mask
+        return out, upsampled_mask
 
 class Decoder(nn.Module):
     def __init__(self, dim_in, style_dim, dim_out, 
@@ -404,18 +444,19 @@ class Decoder(nn.Module):
                                    upsample_initial_channel, resblock_dilation_sizes, 
                                    upsample_kernel_sizes, gen_istft_n_fft, gen_istft_hop_size, disable_complex=disable_complex)
 
-    def forward(self, asr, F0_curve, N, s):
-        F0 = self.F0_conv(F0_curve.unsqueeze(1))
-        N = self.N_conv(N.unsqueeze(1))
-        x = torch.cat([asr, F0, N], axis=1)
-        x = self.encode(x, s)
+    def forward(self, asr, F0_curve, N, s, frame_mask):
+        m = frame_mask.unsqueeze(1)
+        F0 = self.F0_conv(F0_curve)
+        N = self.N_conv(N)
+
+        x = torch.cat([asr, F0, N], axis=1) * m
+        x, _ = self.encode(x, s, m)
         asr_res = self.asr_res(asr)
         res = True
         for block in self.decode:
             if res:
-                x = torch.cat([x, asr_res, F0, N], axis=1)
-            x = block(x, s)
-            if block.upsample_type != "none":
+                x = torch.cat([x, asr_res, F0, N], axis=1) * m
+            x, m = block(x, s, m)
+            if block.upsample_type:
                 res = False
-        x = self.generator(x, s, F0_curve)
         return x

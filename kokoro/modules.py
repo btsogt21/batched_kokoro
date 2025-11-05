@@ -7,6 +7,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+def lengthAwareLSTM(original_lstm: nn.LSTM, x, lengths):
+    lengths = lengths if lengths.device == torch.device('cpu') else lengths.to('cpu')
+    x = nn.utils.rnn.pack_padded_sequence(x, lengths, True, False)
+    original_lstm.flatten_parameters()
+    x, _ = original_lstm(x)
+    x, y = nn.utils.rnn.pad_packed_sequence(x, batch_first=True)
+    return x, y
 
 class LinearNorm(nn.Module):
     def __init__(self, in_dim, out_dim, bias=True, w_init_gain='linear'):
@@ -56,11 +63,7 @@ class TextEncoder(nn.Module):
             x = c(x)
             x.masked_fill_(m, 0.0)
         x = x.transpose(1, 2)  # [B, T, chn]
-        lengths = input_lengths if input_lengths.device == torch.device('cpu') else input_lengths.to('cpu')
-        x = nn.utils.rnn.pack_padded_sequence(x, lengths, batch_first=True, enforce_sorted=False)
-        self.lstm.flatten_parameters()
-        x, _ = self.lstm(x)
-        x, _ = nn.utils.rnn.pad_packed_sequence(x, batch_first=True)
+        x, _ = lengthAwareLSTM(self.lstm, x, input_lengths)
         x = x.transpose(-1, -2)
         x_pad = torch.zeros([x.shape[0], x.shape[1], m.shape[-1]], device=x.device)
         x_pad[:, :, :x.shape[-1]] = x
@@ -109,11 +112,7 @@ class ProsodyPredictor(nn.Module):
     def forward(self, texts, style, text_lengths, alignment, m):
         d = self.text_encoder(texts, style, text_lengths, m)
         m = m.unsqueeze(1)
-        lengths = text_lengths if text_lengths.device == torch.device('cpu') else text_lengths.to('cpu')
-        x = nn.utils.rnn.pack_padded_sequence(d, lengths, batch_first=True, enforce_sorted=False)
-        self.lstm.flatten_parameters()
-        x, _ = self.lstm(x)
-        x, _ = nn.utils.rnn.pad_packed_sequence(x, batch_first=True)
+        x, _ = lengthAwareLSTM(self.lstm, torch.cat([d, style.unsqueeze(1).expand(-1, d.size(1), -1)], -1), text_lengths)
         x_pad = torch.zeros([x.shape[0], m.shape[-1], x.shape[-1]], device=x.device)
         x_pad[:, :x.shape[1], :] = x
         x = x_pad
@@ -121,17 +120,22 @@ class ProsodyPredictor(nn.Module):
         en = (d.transpose(-1, -2) @ alignment)
         return duration.squeeze(-1), en
 
-    def F0Ntrain(self, x, s):
-        x, _ = self.shared(x.transpose(-1, -2))
+    def F0Ntrain(self, x, s, x_lengths, frame_mask=None): 
+        x, _ = lengthAwareLSTM(self.shared, x.transpose(-1, -2), x_lengths)
+
+        m1 = frame_mask.unsqueeze(1)
+        m2 = frame_mask.unsqueeze(1)
+
         F0 = x.transpose(-1, -2)
         for block in self.F0:
-            F0 = block(F0, s)
-        F0 = self.F0_proj(F0)
+           F0, m1 = block(F0, s, m1)  # b x d_model x max_dur 
+        F0 = self.F0_proj(F0) * m1 # b x 1 x 2*max_dur
+
         N = x.transpose(-1, -2)
         for block in self.N:
-            N = block(N, s)
-        N = self.N_proj(N)
-        return F0.squeeze(1), N.squeeze(1)
+           N, m2 = block(N, s, m2)  # b x d_model x max_dur 
+        N = self.N_proj(N) * m2 # b x 1 x 2*max_dur
+        return F0, N
 
 
 class DurationEncoder(nn.Module):
@@ -161,12 +165,7 @@ class DurationEncoder(nn.Module):
             else:
                 lengths = text_lengths if text_lengths.device == torch.device('cpu') else text_lengths.to('cpu')
                 x = x.transpose(-1, -2)
-                x = nn.utils.rnn.pack_padded_sequence(
-                    x, lengths, batch_first=True, enforce_sorted=False)
-                block.flatten_parameters()
-                x, _ = block(x)
-                x, _ = nn.utils.rnn.pad_packed_sequence(
-                    x, batch_first=True)
+                x, _ = lengthAwareLSTM(block, x, lengths)
                 x = F.dropout(x, p=self.dropout, training=False)
                 x = x.transpose(-1, -2)
                 x_pad = torch.zeros([x.shape[0], x.shape[1], m.shape[-1]], device=x.device)

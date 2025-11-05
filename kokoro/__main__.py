@@ -15,7 +15,7 @@ espeak not installed: `apt-get install espeak-ng`
 import argparse
 import wave
 from pathlib import Path
-from typing import Generator, TYPE_CHECKING
+from typing import Generator, TYPE_CHECKING, Union
 
 import numpy as np
 from loguru import logger
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 
 def generate_audio(
-    text: str, kokoro_language: str, voice: str, speed=1
+    text: Union[str, list[str]], kokoro_language: str, voice: str, speed=1
 ) -> Generator["KPipeline.Result", None, None]:
     from kokoro import KPipeline
 
@@ -48,7 +48,7 @@ def generate_audio(
 
 
 def generate_and_save_audio(
-    output_file: Path, text: str, kokoro_language: str, voice: str, speed=1
+    output_file: Path, text: Union[str, list[str]], kokoro_language: str, voice: str, speed=1
 ) -> None:
     with wave.open(str(output_file.resolve()), "wb") as wav_file:
         wav_file.setnchannels(1)  # Mono audio
